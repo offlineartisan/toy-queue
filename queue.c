@@ -98,6 +98,8 @@ void queue_init(queue_t *q, size_t s) {
     q->tail = 0;
     q->head_seq = 0;
     q->tail_seq = 0;
+    q->readable_waiters = 0;
+    q->writeable_waiters = 0;
 }
 
 void queue_destroy(queue_t *q) {
@@ -127,26 +129,32 @@ void queue_destroy(queue_t *q) {
 }
 
 void queue_put(queue_t *q, uint8_t *buffer, size_t size) {
+    const size_t total = size + sizeof(message_t);
     pthread_mutex_lock(&q->lock);
     
     // Wait for space to become available
-    while(q->size - (q->tail - q->head) < size + sizeof(message_t)) {
+    while(q->size - (q->tail - q->head) < total) {
+        q->writeable_waiters++;
         pthread_cond_wait(&q->writeable, &q->lock);
+        q->writeable_waiters--;
     }
     
     // Construct header
+    const size_t tail = q->tail;
     message_t m;
     m.len = size;
     m.seq = q->tail_seq++;
     
     // Write message
-    memcpy(&q->buffer[q->tail                    ], &m,     sizeof(message_t));
-    memcpy(&q->buffer[q->tail + sizeof(message_t)], buffer, size             );
+    memcpy(&q->buffer[tail                    ], &m,     sizeof(message_t));
+    memcpy(&q->buffer[tail + sizeof(message_t)], buffer, size             );
     
     // Increment write index
-    q->tail  += size + sizeof(message_t);
+    q->tail = tail + total;
     
-    pthread_cond_signal(&q->readable);
+    if(q->readable_waiters > 0) {
+        pthread_cond_signal(&q->readable);
+    }
     pthread_mutex_unlock(&q->lock);
 }
 
@@ -155,20 +163,26 @@ size_t queue_get(queue_t *q, uint8_t *buffer, size_t max) {
     
     // Wait for a message that we can successfully consume to reach the front of the queue
     message_t m;
+    size_t head;
     for(;;) {
     
         // Wait for a message to arrive
         while((q->tail - q->head) == 0){
+            q->readable_waiters++;
             pthread_cond_wait(&q->readable, &q->lock);
+            q->readable_waiters--;
         }
         
         // Read message header
-        memcpy(&m, &q->buffer[q->head], sizeof(message_t));
+        head = q->head;
+        memcpy(&m, &q->buffer[head], sizeof(message_t));
         
         // Message too long, wait for someone else to consume it
         if(m.len > max){
             while(q->head_seq == m.seq) {
+                q->writeable_waiters++;
                 pthread_cond_wait(&q->writeable, &q->lock);
+                q->writeable_waiters--;
             }
             continue;
         }
@@ -178,19 +192,20 @@ size_t queue_get(queue_t *q, uint8_t *buffer, size_t max) {
     } 
     
     // Read message body
-    memcpy(buffer, &q->buffer[q->head + sizeof(message_t)], m.len);
+    memcpy(buffer, &q->buffer[head + sizeof(message_t)], m.len);
     
     // Consume the message by incrementing the read pointer
-    q->head += m.len + sizeof(message_t);
+    head += m.len + sizeof(message_t);
     q->head_seq++;
     
     // When read buffer moves into 2nd memory region, we can reset to the 1st region
-    if(q->head >= q->size) {
-        q->head -= q->size;
-        q->tail -= q->size;
-    }
+    const size_t wrap = (head >= q->size) ? q->size : 0;
+    q->head = head - wrap;
+    q->tail -= wrap;
     
-    pthread_cond_signal(&q->writeable);
+    if(q->writeable_waiters > 0) {
+        pthread_cond_signal(&q->writeable);
+    }
     pthread_mutex_unlock(&q->lock);
     
     return m.len;

@@ -7,27 +7,21 @@
 /** Blocking queue data structure
  */
 typedef struct __queue_t__ {
-    // backing buffer and size
+    // hot synchronization and ring-buffer state (grouped for cache locality)
+    pthread_mutex_t lock;
     uint8_t *buffer;
     size_t size;
-    
-    // backing buffer's memfd descriptor
-    int fd;
-    
-    // read / write indices
     size_t head;
     size_t tail;
-    
-    // sequence number of next consumable message
     size_t head_seq;
-    
-    // sequence number of last written message
     size_t tail_seq;
-    
-    // synchronization primitives
+    unsigned int readable_waiters;
+    unsigned int writeable_waiters;
+
+    // cold fields (only touched when waiting/signaling or init/destroy)
+    int fd;
     pthread_cond_t readable;
     pthread_cond_t writeable;
-    pthread_mutex_t lock;
 } queue_t;
 
 /** Initialize a blocking queue *q* of size *s*
